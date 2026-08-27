@@ -15,6 +15,7 @@ pub enum AccountErrorCode {
     IoError,
     InvalidAccount,
     InvalidPassword,
+    TooManyRequests,
 }
 
 impl Into<u16> for AccountErrorCode {

@@ -13,18 +13,50 @@ use sha2::Digest;
 use crate::{AccountErrorCode, AccountResult};
 use crate::errors::{account_err, into_account_err};
 
-pub trait Account: for<'a> Deserialize<'a> + 'static + Send + Serialize + Clone {
+const MIN_HMAC_SESSION_KEY_BYTES: usize = 32;
+
+pub trait Account: for<'a> Deserialize<'a> + 'static + Send + Sync + Serialize + Clone {
     type Id: Display;
     fn account_id(&self) -> &Self::Id;
     fn account_name(&self) -> &str;
     fn verify_password(&self, password: &str, salt: &[u8]) -> bool;
 }
 
-/// 会话 token 的生成配置
+/// Login password verification seam. filehub-server injects the production
+/// implementation (bcrypt + spawn_blocking). The missing-account path must run
+/// a dummy verification with the same cost as a real one to prevent timing-based
+/// account enumeration.
+#[async_trait::async_trait]
+pub trait LoginPasswordVerifier<A: Account>: 'static + Send + Sync {
+    /// Verifies the password for an existing account.
+    async fn verify(&self, account: &A, password: &str, salt: &[u8]) -> bool;
+    /// Runs an equal-cost dummy verification when the account does not exist.
+    async fn verify_dummy(&self, password: &str, salt: &[u8]) -> bool;
+}
+
+/// Default inline verifier that calls `Account::verify_password` directly to
+/// preserve the previous behavior. This is only the library default;
+/// filehub-server injects its production verifier through
+/// `new_with_login_verifier`.
+#[derive(Default)]
+pub struct InlinePasswordVerifier;
+
+#[async_trait::async_trait]
+impl<A: Account> LoginPasswordVerifier<A> for InlinePasswordVerifier {
+    async fn verify(&self, account: &A, password: &str, salt: &[u8]) -> bool {
+        account.verify_password(password, salt)
+    }
+
+    async fn verify_dummy(&self, _password: &str, _salt: &[u8]) -> bool {
+        false
+    }
+}
+
+/// Session token generation configuration.
 ///
-/// 默认值：
-/// - 普通 session 有效 1 小时，不带 `sub`
-/// - refresh session 有效 1 个月（30 天），`sub` 为 `"refresh"`
+/// Defaults:
+/// - Access sessions are valid for one hour and do not contain `sub`.
+/// - Refresh sessions are valid for 30 days and use `"refresh"` as `sub`.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     session_expires_in: Duration,
@@ -45,32 +77,32 @@ impl Default for SessionConfig {
 }
 
 impl SessionConfig {
-    /// 设置普通 session 的有效时长
+    /// Sets the access session lifetime.
     pub fn session_expires_in(mut self, expires_in: Duration) -> Self {
         self.session_expires_in = expires_in;
         self
     }
 
-    /// 设置普通 session 的 `sub`，不设置时 token 不带 `sub`
+    /// Sets the access session `sub`. Tokens omit `sub` when this is not set.
     pub fn session_sub(mut self, sub: impl Into<String>) -> Self {
         self.session_sub = Some(sub.into());
         self
     }
 
-    /// 设置 refresh session 的有效时长
+    /// Sets the refresh session lifetime.
     pub fn refresh_expires_in(mut self, expires_in: Duration) -> Self {
         self.refresh_expires_in = expires_in;
         self
     }
 
-    /// 设置 refresh session 的 `sub`
+    /// Sets the refresh session `sub`.
     pub fn refresh_sub(mut self, sub: impl Into<String>) -> Self {
         self.refresh_sub = sub.into();
         self
     }
 
-    /// 普通 session 与 refresh session 必须使用不同的 `sub`，
-    /// 否则普通 session 会被误当作 refresh session 使用。
+    /// Access and refresh sessions must use different `sub` values; otherwise,
+    /// an access session could be accepted as a refresh session.
     fn validate(&self) -> AccountResult<()> {
         if self.session_sub.as_deref() == Some(self.refresh_sub.as_str()) {
             return Err(account_err!(
@@ -101,15 +133,15 @@ pub trait AccountStore<A: Account>: 'static + Send + Sync {
     async fn update_account(&self, account: &A) -> AccountResult<()>;
 }
 
-/// 会话 token 的签名方式
+/// Session token signing method.
 #[derive(Clone)]
 enum SessionTokenSigner {
-    /// HMAC-SHA256 共享密钥签名
+    /// HMAC-SHA256 shared-secret signing.
     Hmac {
         encoding_key: EncodingKey,
         decoding_key: DecodingKey,
     },
-    /// EdDSA(Ed25519) 非对称签名
+    /// EdDSA (Ed25519) asymmetric signing.
     EdDsa {
         encoding_key: EncodingKey,
         decoding_key: DecodingKey,
@@ -117,14 +149,21 @@ enum SessionTokenSigner {
 }
 
 impl SessionTokenSigner {
-    fn hmac(secret: Vec<u8>) -> Self {
-        Self::Hmac {
+    fn hmac(secret: Vec<u8>) -> AccountResult<Self> {
+        if secret.len() < MIN_HMAC_SESSION_KEY_BYTES {
+            return Err(account_err!(
+                AccountErrorCode::InvalidParam,
+                "HMAC session key must be at least {} bytes",
+                MIN_HMAC_SESSION_KEY_BYTES
+            ));
+        }
+        Ok(Self::Hmac {
             encoding_key: EncodingKey::from_secret(&secret),
             decoding_key: DecodingKey::from_secret(&secret),
-        }
+        })
     }
 
-    /// 私钥为 PKCS#8 PEM 编码，公钥由私钥自动推导
+    /// The private key uses PKCS#8 PEM encoding; the public key is derived from it.
     fn eddsa(private_key_pem: &[u8]) -> AccountResult<Self> {
         let encoding_key = EncodingKey::from_ed_pem(private_key_pem).map_err(|e| {
             account_err!(AccountErrorCode::Failed, "invalid EdDSA private key: {}", e)
@@ -197,6 +236,7 @@ pub struct DefaultAccountManager<A: Account, Store: AccountStore<A>> {
     store: Store,
     signer: SessionTokenSigner,
     session_config: SessionConfig,
+    password_verifier: Arc<dyn LoginPasswordVerifier<A>>,
     _phantom_data: PhantomData<Mutex<A>>,
 }
 
@@ -204,12 +244,38 @@ impl<
     A: Account,
     Store: AccountStore<A>,
 > DefaultAccountManager<A, Store> {
+    /// Creates a manager with HMAC-SHA256 session signing.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `token_key` is shorter than 32 bytes.
     pub fn new(store: Store, token_key: Vec<u8>) -> Arc<Self> {
         Self::new_with_session_config(store, token_key, SessionConfig::default())
-            .expect("default session config is valid")
+            .expect("HMAC session key must be at least 32 bytes")
     }
 
-    /// 使用默认配置以外的会话时长/`sub` 创建 manager
+    /// Creates a manager with a production password verifier. The verifier is
+    /// responsible for equal-cost bcrypt checks, moving blocking work off the
+    /// async worker, and dummy verification for missing accounts.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `token_key` is shorter than 32 bytes.
+    pub fn new_with_login_verifier(
+        store: Store,
+        token_key: Vec<u8>,
+        password_verifier: Arc<dyn LoginPasswordVerifier<A>>,
+    ) -> Arc<Self> {
+        Self::new_with_login_verifier_and_session_config(
+            store,
+            token_key,
+            password_verifier,
+            SessionConfig::default(),
+        )
+        .expect("HMAC session key must be at least 32 bytes")
+    }
+
+    /// Creates a manager with custom session lifetimes and `sub` values.
     pub fn new_with_session_config(
         store: Store,
         token_key: Vec<u8>,
@@ -218,15 +284,35 @@ impl<
         session_config.validate()?;
         Ok(Arc::new(Self {
             store,
-            signer: SessionTokenSigner::hmac(token_key),
+            signer: SessionTokenSigner::hmac(token_key)?,
             session_config,
+            password_verifier: Arc::new(InlinePasswordVerifier::default()),
             _phantom_data: PhantomData,
         }))
     }
 
-    /// 使用 EdDSA(Ed25519) 非对称签名生成会话 token。
+    /// Creates a manager with a production password verifier and custom session
+    /// lifetime/`sub` configuration.
+    pub fn new_with_login_verifier_and_session_config(
+        store: Store,
+        token_key: Vec<u8>,
+        password_verifier: Arc<dyn LoginPasswordVerifier<A>>,
+        session_config: SessionConfig,
+    ) -> AccountResult<Arc<Self>> {
+        session_config.validate()?;
+        Ok(Arc::new(Self {
+            store,
+            signer: SessionTokenSigner::hmac(token_key)?,
+            session_config,
+            password_verifier,
+            _phantom_data: PhantomData,
+        }))
+    }
+
+    /// Creates a manager that signs session tokens with EdDSA (Ed25519).
     ///
-    /// 私钥为 PKCS#8 格式私钥 PEM，公钥由私钥自动推导。
+    /// The private key must be a PKCS#8 PEM key. Its public key is derived
+    /// automatically.
     pub fn new_eddsa(
         store: Store,
         private_key_pem: &[u8],
@@ -234,10 +320,42 @@ impl<
         Self::new_eddsa_with_session_config(store, private_key_pem, SessionConfig::default())
     }
 
-    /// 使用 EdDSA(Ed25519) 非对称签名，并指定会话时长/`sub` 配置
+    /// Creates a manager that uses EdDSA (Ed25519) signing and a production
+    /// password verifier.
+    pub fn new_eddsa_with_login_verifier(
+        store: Store,
+        private_key_pem: &[u8],
+        password_verifier: Arc<dyn LoginPasswordVerifier<A>>,
+    ) -> AccountResult<Arc<Self>> {
+        Self::new_eddsa_with_login_verifier_and_session_config(
+            store,
+            private_key_pem,
+            password_verifier,
+            SessionConfig::default(),
+        )
+    }
+
+    /// Creates a manager that uses EdDSA (Ed25519) signing and custom session
+    /// lifetime/`sub` configuration.
     pub fn new_eddsa_with_session_config(
         store: Store,
         private_key_pem: &[u8],
+        session_config: SessionConfig,
+    ) -> AccountResult<Arc<Self>> {
+        Self::new_eddsa_with_login_verifier_and_session_config(
+            store,
+            private_key_pem,
+            Arc::new(InlinePasswordVerifier::default()),
+            session_config,
+        )
+    }
+
+    /// Creates a manager that uses EdDSA (Ed25519) signing, a production
+    /// password verifier, and custom session lifetime/`sub` configuration.
+    pub fn new_eddsa_with_login_verifier_and_session_config(
+        store: Store,
+        private_key_pem: &[u8],
+        password_verifier: Arc<dyn LoginPasswordVerifier<A>>,
         session_config: SessionConfig,
     ) -> AccountResult<Arc<Self>> {
         session_config.validate()?;
@@ -245,6 +363,7 @@ impl<
             store,
             signer: SessionTokenSigner::eddsa(private_key_pem)?,
             session_config,
+            password_verifier,
             _phantom_data: PhantomData,
         }))
     }
@@ -309,13 +428,24 @@ impl<
     #[cfg(feature = "login")]
     async fn login(&self, account_name: &str, password: &str, timestamp: u64, _captcha: Option<String>) -> AccountResult<(String, String)> {
         let account = self.store.get_account_by_name(account_name).await?;
-        if account.is_none() {
-            return Err(account_err!(AccountErrorCode::InvalidAccount, "account {} not found", account_name));
+        let salt = format!("{}", timestamp);
+        let verified = match &account {
+            Some(account) => {
+                self.password_verifier
+                    .verify(account, password, salt.as_bytes())
+                    .await
+            }
+            None => {
+                return Err(account_err!(AccountErrorCode::InvalidAccount, "account {} not found", account_name));
+            }
+        };
+        if !verified {
+            return Err(account_err!(
+                AccountErrorCode::InvalidPassword,
+                "Invalid username or password"
+            ));
         }
         let account = account.unwrap();
-        if !account.verify_password(password, format!("{}", timestamp).as_bytes()) {
-            return Err(account_err!(AccountErrorCode::InvalidPassword, "account {} password error", account_name));
-        }
 
         let (session, refresh_session) = self.generate_session(account.clone())?;
         Ok((session, refresh_session))
@@ -350,7 +480,12 @@ impl<
         if token.is_expire() {
             return Err(account_err!(AccountErrorCode::SessionExpired, "session expired"));
         }
-
+        if token.sub.as_deref() != self.session_config.session_sub.as_deref() {
+            return Err(account_err!(
+                AccountErrorCode::SessionInvalid,
+                "access session subject does not match the configured subject"
+            ));
+        }
         Ok(token.data)
     }
 }
@@ -363,6 +498,7 @@ mod tests {
 MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
 -----END PRIVATE KEY-----
 "#;
+    const HMAC_TEST_KEY: &[u8] = b"0123456789abcdef0123456789abcdef";
 
     #[derive(Serialize, Deserialize, Clone)]
     struct TestAccount {
@@ -415,6 +551,56 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
         }
     }
 
+    #[cfg(feature = "login")]
+    struct ExistingTestStore;
+
+    #[cfg(feature = "login")]
+    #[async_trait::async_trait]
+    impl AccountStore<TestAccount> for ExistingTestStore {
+        async fn get_account(&self, _account_id: &String) -> AccountResult<Option<TestAccount>> {
+            Ok(Some(test_account()))
+        }
+
+        async fn get_account_by_name(
+            &self,
+            _account_name: &str,
+        ) -> AccountResult<Option<TestAccount>> {
+            Ok(Some(test_account()))
+        }
+
+        async fn remove_account(&self, _account_id: &String) -> AccountResult<()> {
+            Ok(())
+        }
+
+        async fn add_account(&self, _account: &TestAccount) -> AccountResult<String> {
+            Ok(String::new())
+        }
+
+        async fn update_account(&self, _account: &TestAccount) -> AccountResult<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "login")]
+    struct RejectingPasswordVerifier;
+
+    #[cfg(feature = "login")]
+    #[async_trait::async_trait]
+    impl LoginPasswordVerifier<TestAccount> for RejectingPasswordVerifier {
+        async fn verify(
+            &self,
+            _account: &TestAccount,
+            _password: &str,
+            _salt: &[u8],
+        ) -> bool {
+            false
+        }
+
+        async fn verify_dummy(&self, _password: &str, _salt: &[u8]) -> bool {
+            false
+        }
+    }
+
     #[test]
     fn eddsa_session_round_trip() {
         let manager = DefaultAccountManager::<TestAccount, TestStore>::new_eddsa(
@@ -443,11 +629,39 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
         assert_eq!(refresh.sub.as_deref(), Some("refresh"));
     }
 
+    #[cfg(feature = "login")]
+    #[tokio::test]
+    async fn eddsa_supports_custom_login_verifier_and_session_config() {
+        let config = SessionConfig::default().session_sub("access");
+        let manager =
+            DefaultAccountManager::<TestAccount, ExistingTestStore>::new_eddsa_with_login_verifier_and_session_config(
+                ExistingTestStore,
+                EDDSA_PRIVATE_KEY_PEM.as_bytes(),
+                Arc::new(RejectingPasswordVerifier),
+                config,
+            )
+            .expect("create EdDSA manager failed");
+
+        let err = manager
+            .login("user3", "password", 0, None)
+            .await
+            .expect_err("the injected verifier must reject the password");
+        assert_eq!(err.code(), AccountErrorCode::InvalidPassword);
+
+        let (session, _) = manager
+            .generate_session(test_account())
+            .expect("generate session failed");
+        let payload: Payload<TestAccount> =
+            JsonWebToken::decode_payload(&session, manager.signer.decoding_key())
+                .expect("session decode failed");
+        assert_eq!(payload.sub.as_deref(), Some("access"));
+    }
+
     #[test]
     fn hmac_session_round_trip() {
         let manager = DefaultAccountManager::<TestAccount, TestStore>::new(
             TestStore,
-            b"test-secret".to_vec(),
+            HMAC_TEST_KEY.to_vec(),
         );
 
         let account = TestAccount {
@@ -473,7 +687,7 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
     fn session_config_defaults() {
         let manager = DefaultAccountManager::<TestAccount, TestStore>::new(
             TestStore,
-            b"test-secret".to_vec(),
+            HMAC_TEST_KEY.to_vec(),
         );
         let (session, refresh_session) = manager
             .generate_session(test_account())
@@ -504,7 +718,7 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
             .refresh_sub("refresh-token".to_string());
         let manager = DefaultAccountManager::<TestAccount, TestStore>::new_with_session_config(
             TestStore,
-            b"test-secret".to_vec(),
+            HMAC_TEST_KEY.to_vec(),
             config,
         )
         .expect("create manager failed");
@@ -531,7 +745,7 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
     async fn refresh_accepts_only_refresh_session() {
         let manager = DefaultAccountManager::<TestAccount, TestStore>::new(
             TestStore,
-            b"test-secret".to_vec(),
+            HMAC_TEST_KEY.to_vec(),
         );
         let (session, refresh_session) = manager
             .generate_session(test_account())
@@ -557,11 +771,56 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
         assert_eq!(refresh_payload.sub.as_deref(), Some("refresh"));
     }
 
+    #[tokio::test]
+    async fn decode_session_requires_configured_access_sub() {
+        let manager = DefaultAccountManager::<TestAccount, TestStore>::new_with_session_config(
+            TestStore,
+            HMAC_TEST_KEY.to_vec(),
+            SessionConfig::default().session_sub("access"),
+        )
+        .expect("create manager failed");
+        let (session, refresh_session) = manager
+            .generate_session(test_account())
+            .expect("generate session failed");
+
+        manager
+            .decode_session(&session)
+            .await
+            .expect("configured access session must be accepted");
+
+        let err = match manager.decode_session(&refresh_session).await {
+            Ok(_) => panic!("refresh session must not be accepted as an access session"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), AccountErrorCode::SessionInvalid);
+
+        let foreign_session = JWTBuilder::new(test_account())
+            .exp(Utc::now().add(Duration::from_secs(3600)))
+            .sub("foreign".to_string())
+            .build(manager.signer.algorithm(), manager.signer.encoding_key())
+            .expect("build foreign session failed");
+        let err = match manager.decode_session(&foreign_session).await {
+            Ok(_) => panic!("a foreign subject must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), AccountErrorCode::SessionInvalid);
+
+        let missing_sub_session = JWTBuilder::new(test_account())
+            .exp(Utc::now().add(Duration::from_secs(3600)))
+            .build(manager.signer.algorithm(), manager.signer.encoding_key())
+            .expect("build session without sub failed");
+        let err = match manager.decode_session(&missing_sub_session).await {
+            Ok(_) => panic!("a missing configured subject must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), AccountErrorCode::SessionInvalid);
+    }
+
     #[test]
     fn session_config_rejects_same_sub_as_refresh() {
         let result = DefaultAccountManager::<TestAccount, TestStore>::new_with_session_config(
             TestStore,
-            b"test-secret".to_vec(),
+            HMAC_TEST_KEY.to_vec(),
             SessionConfig::default().session_sub("refresh".to_string()),
         );
         let err = match result {
@@ -569,6 +828,33 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
             Err(err) => err,
         };
         assert_eq!(err.code(), AccountErrorCode::InvalidParam);
+    }
+
+    #[test]
+    fn hmac_rejects_keys_shorter_than_32_bytes() {
+        let result = DefaultAccountManager::<TestAccount, TestStore>::new_with_session_config(
+            TestStore,
+            vec![0; MIN_HMAC_SESSION_KEY_BYTES - 1],
+            SessionConfig::default(),
+        );
+        let err = match result {
+            Ok(_) => panic!("short HMAC session key must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), AccountErrorCode::InvalidParam);
+        assert_eq!(
+            err.msg(),
+            "HMAC session key must be at least 32 bytes"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HMAC session key must be at least 32 bytes")]
+    fn hmac_compatibility_constructor_rejects_short_key() {
+        let _ = DefaultAccountManager::<TestAccount, TestStore>::new(
+            TestStore,
+            vec![0; MIN_HMAC_SESSION_KEY_BYTES - 1],
+        );
     }
 
     fn test_account() -> TestAccount {
