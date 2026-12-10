@@ -14,6 +14,7 @@ use crate::{AccountErrorCode, AccountResult};
 use crate::errors::{account_err, into_account_err};
 
 const MIN_HMAC_SESSION_KEY_BYTES: usize = 32;
+const DEFAULT_MAX_REFRESH_THRESHOLD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub trait Account: for<'a> Deserialize<'a> + 'static + Send + Sync + Serialize + Clone {
     type Id: Display;
@@ -57,11 +58,14 @@ impl<A: Account> LoginPasswordVerifier<A> for InlinePasswordVerifier {
 /// Defaults:
 /// - Access sessions are valid for one hour and do not contain `sub`.
 /// - Refresh sessions are valid for 30 days and use `"refresh"` as `sub`.
+/// - Refresh sessions are rotated when their remaining lifetime is below the
+///   smaller of seven days and half their configured lifetime.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     session_expires_in: Duration,
     session_sub: Option<String>,
     refresh_expires_in: Duration,
+    refresh_threshold: Option<Duration>,
     refresh_sub: String,
 }
 
@@ -71,6 +75,7 @@ impl Default for SessionConfig {
             session_expires_in: Duration::from_secs(3600),
             session_sub: None,
             refresh_expires_in: Duration::from_secs(30 * 24 * 60 * 60),
+            refresh_threshold: None,
             refresh_sub: "refresh".to_string(),
         }
     }
@@ -93,6 +98,20 @@ impl SessionConfig {
     pub fn refresh_expires_in(mut self, expires_in: Duration) -> Self {
         self.refresh_expires_in = expires_in;
         self
+    }
+
+    /// Rotates a refresh session only when its remaining lifetime is strictly
+    /// below this threshold. Set it to zero to disable rotation.
+    pub fn refresh_threshold(mut self, threshold: Duration) -> Self {
+        self.refresh_threshold = Some(threshold);
+        self
+    }
+
+    fn should_rotate_refresh_session(&self, remaining: Duration) -> bool {
+        let threshold = self
+            .refresh_threshold
+            .unwrap_or_else(|| DEFAULT_MAX_REFRESH_THRESHOLD.min(self.refresh_expires_in / 2));
+        remaining < threshold
     }
 
     /// Sets the refresh session `sub`.
@@ -158,8 +177,12 @@ impl SessionTokenSigner {
             ));
         }
         Ok(Self::Hmac {
-            encoding_key: EncodingKey::from_secret(&secret),
-            decoding_key: DecodingKey::from_secret(&secret),
+            encoding_key: EncodingKey::from_secret(&secret).map_err(|e| {
+                account_err!(AccountErrorCode::InvalidParam, "invalid HMAC signing key: {}", e)
+            })?,
+            decoding_key: DecodingKey::from_secret(&secret).map_err(|e| {
+                account_err!(AccountErrorCode::InvalidParam, "invalid HMAC verification key: {}", e)
+            })?,
         })
     }
 
@@ -228,6 +251,7 @@ pub trait Captcha: 'static + Send + Sync {
 pub trait AccountManager<A: Account>: 'static + Send + Sync {
     #[cfg(feature = "login")]
     async fn login(&self, account_name: &str, password: &str, timestamp: u64, captcha: Option<String>) -> AccountResult<(String, String)>;
+    /// Issues an access session. The returned refresh session may be unchanged.
     async fn refresh_session(&self, refresh_session: &str) -> AccountResult<(String, String)>;
     async fn decode_session(&self, session: &str) -> AccountResult<A>;
 }
@@ -394,28 +418,39 @@ impl<
     }
 
     fn generate_session(&self, account: A) -> AccountResult<(String, String)> {
-        let mut session_builder = JWTBuilder::new(account.clone())
-            .exp(Utc::now().add(self.session_config.session_expires_in))
-            .iat(Utc::now());
+        Ok((
+            self.generate_access_session(&account)?,
+            self.generate_refresh_session(&account)?,
+        ))
+    }
+
+    fn generate_access_session(&self, account: &A) -> AccountResult<String> {
+        let now = Utc::now();
+        let mut session_builder = JWTBuilder::new(account)
+            .exp(now.add(self.session_config.session_expires_in))
+            .iat(now);
         if let Some(sub) = &self.session_config.session_sub {
             session_builder = session_builder.sub(sub.clone());
         }
-        let session = session_builder
+        session_builder
             .build(self.signer.algorithm(), self.signer.encoding_key())
             .map_err(into_account_err!(
                 AccountErrorCode::Failed,
                 "build jwt failed"
-            ))?;
-        let refresh_session = JWTBuilder::new(account)
-            .exp(Utc::now().add(self.session_config.refresh_expires_in))
-            .iat(Utc::now())
+            ))
+    }
+
+    fn generate_refresh_session(&self, account: &A) -> AccountResult<String> {
+        let now = Utc::now();
+        JWTBuilder::new(account)
+            .exp(now.add(self.session_config.refresh_expires_in))
+            .iat(now)
             .sub(self.session_config.refresh_sub.clone())
             .build(self.signer.algorithm(), self.signer.encoding_key())
             .map_err(into_account_err!(
                 AccountErrorCode::Failed,
                 "build jwt failed"
-            ))?;
-        Ok((session, refresh_session))
+            ))
     }
 
 }
@@ -447,8 +482,7 @@ impl<
         }
         let account = account.unwrap();
 
-        let (session, refresh_session) = self.generate_session(account.clone())?;
-        Ok((session, refresh_session))
+        self.generate_session(account)
     }
 
     async fn refresh_session(&self, refresh_session: &str) -> AccountResult<(String, String)> {
@@ -459,12 +493,24 @@ impl<
         if token.sub.as_deref() != Some(self.session_config.refresh_sub.as_str()) {
             return Err(account_err!(AccountErrorCode::SessionInvalid, "refresh token error"));
         }
-        if token.is_expire() {
-            return Err(account_err!(AccountErrorCode::SessionExpired, "session expired"));
-        }
+        let expires_at = token.exp.ok_or_else(|| {
+            account_err!(AccountErrorCode::SessionInvalid, "refresh token has no expiration")
+        })?;
+        let now = Utc::now().timestamp() as u64;
+        let remaining = expires_at
+            .checked_sub(now)
+            .filter(|remaining| *remaining > 0)
+            .ok_or_else(|| account_err!(AccountErrorCode::SessionExpired, "session expired"))?;
 
-        let (session, refresh_session) = self.generate_session(token.data.clone())?;
-        Ok((session, refresh_session))
+        if self
+            .session_config
+            .should_rotate_refresh_session(Duration::from_secs(remaining))
+        {
+            self.generate_session(token.data)
+        } else {
+            let session = self.generate_access_session(&token.data)?;
+            Ok((session, refresh_session.to_owned()))
+        }
     }
 
     async fn decode_session(&self, session: &str) -> AccountResult<A> {
@@ -761,6 +807,7 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
             .refresh_session(&refresh_session)
             .await
             .expect("refresh with refresh session failed");
+        assert_eq!(new_refresh_session, refresh_session);
         let session_payload: Payload<TestAccount> =
             JsonWebToken::decode_payload(&new_session, manager.signer.decoding_key())
                 .expect("new session decode failed");
@@ -769,6 +816,78 @@ MC4CAQAwBQYDK2VwBCIEIJZGFftvvepQyj/AsNe6SqiibTPyIkFMm6HI6yyKa3Mm
             JsonWebToken::decode_payload(&new_refresh_session, manager.signer.decoding_key())
                 .expect("new refresh decode failed");
         assert_eq!(refresh_payload.sub.as_deref(), Some("refresh"));
+    }
+
+    #[test]
+    fn refresh_threshold_is_strict_and_can_disable_rotation() {
+        let config = SessionConfig::default().refresh_threshold(Duration::from_secs(120));
+        assert!(config.should_rotate_refresh_session(Duration::from_secs(119)));
+        assert!(!config.should_rotate_refresh_session(Duration::from_secs(120)));
+        assert!(!config.should_rotate_refresh_session(Duration::from_secs(121)));
+        assert!(
+            !config
+                .refresh_threshold(Duration::ZERO)
+                .should_rotate_refresh_session(Duration::from_secs(1))
+        );
+
+        let short_lived = SessionConfig::default().refresh_expires_in(Duration::from_secs(60));
+        assert!(short_lived.should_rotate_refresh_session(Duration::from_secs(29)));
+        assert!(!short_lived.should_rotate_refresh_session(Duration::from_secs(30)));
+    }
+
+    #[tokio::test]
+    async fn refresh_rotates_only_near_expiration_and_uses_configured_lifetime() {
+        let config = SessionConfig::default()
+            .refresh_expires_in(Duration::from_secs(600))
+            .refresh_threshold(Duration::from_secs(120))
+            .refresh_sub("custom-refresh");
+        let manager = DefaultAccountManager::<TestAccount, TestStore>::new_with_session_config(
+            TestStore,
+            HMAC_TEST_KEY.to_vec(),
+            config,
+        )
+        .expect("create manager failed");
+        let now = Utc::now();
+        let make_token = |expires_at| {
+            JWTBuilder::new(test_account())
+                .iat(expires_at - Duration::from_secs(600))
+                .exp(expires_at)
+                .sub("custom-refresh".to_string())
+                .build(manager.signer.algorithm(), manager.signer.encoding_key())
+                .expect("build refresh session failed")
+        };
+
+        let still_valid = make_token(now + Duration::from_secs(300));
+        let (access_session, kept_refresh) = manager
+            .refresh_session(&still_valid)
+            .await
+            .expect("refresh with a longer-lived session failed");
+        assert_eq!(kept_refresh, still_valid);
+        let access: Payload<TestAccount> =
+            JsonWebToken::decode_payload(&access_session, manager.signer.decoding_key())
+                .expect("access session decode failed");
+        assert_eq!(access.data.id, test_account().id);
+        assert_eq!(access.exp.unwrap() - access.iat.unwrap(), 3600);
+        assert!(access.iat.unwrap() >= now.timestamp() as u64);
+
+        let expiring = make_token(now + Duration::from_secs(60));
+        let (_, rotated_refresh) = manager
+            .refresh_session(&expiring)
+            .await
+            .expect("refresh with an expiring session failed");
+        assert_ne!(rotated_refresh, expiring);
+        let rotated: Payload<TestAccount> =
+            JsonWebToken::decode_payload(&rotated_refresh, manager.signer.decoding_key())
+                .expect("rotated refresh session decode failed");
+        assert_eq!(rotated.sub.as_deref(), Some("custom-refresh"));
+        assert_eq!(rotated.exp.unwrap() - rotated.iat.unwrap(), 600);
+
+        let expired = make_token(now - Duration::from_secs(1));
+        let err = manager
+            .refresh_session(&expired)
+            .await
+            .expect_err("an expired refresh session must not be renewed");
+        assert_eq!(err.code(), AccountErrorCode::SessionExpired);
     }
 
     #[tokio::test]
